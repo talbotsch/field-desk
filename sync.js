@@ -159,18 +159,23 @@ async function pull() {
 async function repair() {
   let fixed = 0
   for (let r of all) {
-    let ids = r.remote?.files || {}, files = [], hit = false
+    let ids = { ...(r.remote?.files || {}) }, files = [], hit = false
     for (let f of r.files) {
-      let id = ids[fkey(f)]
-      if (id && !(await readable(f))) {
+      if (await readable(f)) { files.push(f); continue }
+      // Match on name, size and type; a lost photo may also have lost its size, so fall back to the name alone.
+      let k = fkey(f), named = Object.keys(ids).filter(x => x.startsWith(f.name + '|'))
+      if (!ids[k] && named.length === 1) k = named[0]
+      let id = ids[k]
+      if (id) {
         try {
-          files.push(new File([await (await api(API + '/files/' + id + '?alt=media')).blob()], f.name, { type: f.type, lastModified: f.lastModified }))
-          hit = true; continue
+          let file = new File([await (await api(API + '/files/' + id + '?alt=media')).blob()], f.name, { type: f.type || k.split('|')[2], lastModified: f.lastModified })
+          delete ids[k]; ids[fkey(file)] = id // keep the Drive link, so the next upload does not send it again
+          files.push(file); hit = true; continue
         } catch (e) { if (e.auth) throw e; console.warn('Could not restore ' + f.name + ' from Drive', e) }
       }
       files.push(f)
     }
-    if (hit && await storeIf({ ...r, files }, r.updated)) fixed++
+    if (hit && await storeIf({ ...r, files, remote: { ...r.remote, files: ids } }, r.updated)) fixed++
   }
   return fixed
 }
