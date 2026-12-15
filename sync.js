@@ -117,7 +117,8 @@ async function push(r, root) {
 }
 
 // Write only if the note has not been edited since we read it. Returns true if written.
-function storeIf(rec, expectUpdated) {
+async function storeIf(rec, expectUpdated) {
+  rec = await solid(rec) // copy attachments first: an await inside the transaction would end it
   return new Promise((ok, no) => {
     let t = db.transaction('notes', 'readwrite'), s = t.objectStore('notes'), g = s.get(rec.id), wrote = false
     g.onsuccess = () => { if (g.result?.updated === expectUpdated) { s.put(rec); wrote = true } }
@@ -139,17 +140,39 @@ async function pull() {
     let files = [], map = {}
     for (let f of data.files) {
       let have = local?.files.find(x => fkey(x) === fkey(f))
+      if (have && !(await readable(have))) have = null // the phone lost its copy: take Drive's
       let file = have || new File([await (await api(API + '/files/' + f.id + '?alt=media')).blob()], f.name, { type: f.type })
       files.push(file); map[fkey(file)] = f.id
     }
     let rec = { ...data, files, synced: up, remote: { folder: m.parents?.[0], json: m.id, md: p.md, files: map } }
     if (local && local.updated > (local.synced || 0)) {
-      let copy = { ...local, id: crypto.randomUUID(), title: 'Conflict copy · ' + title(local), state: 'Inbox', synced: 0, remote: undefined }
+      let copy = await solid({ ...local, id: crypto.randomUUID(), title: 'Conflict copy · ' + title(local), state: 'Inbox', synced: 0, remote: undefined })
       await run(s => s.add(copy))
     }
     if (await storeIf(rec, local?.updated)) changed++
   }
   return changed
+}
+
+// Attachments this phone can no longer read come back from their copies in Drive.
+// The note's "updated" time is left alone, so a repair is not uploaded again.
+async function repair() {
+  let fixed = 0
+  for (let r of all) {
+    let ids = r.remote?.files || {}, files = [], hit = false
+    for (let f of r.files) {
+      let id = ids[fkey(f)]
+      if (id && !(await readable(f))) {
+        try {
+          files.push(new File([await (await api(API + '/files/' + id + '?alt=media')).blob()], f.name, { type: f.type, lastModified: f.lastModified }))
+          hit = true; continue
+        } catch (e) { if (e.auth) throw e; console.warn('Could not restore ' + f.name + ' from Drive', e) }
+      }
+      files.push(f)
+    }
+    if (hit && await storeIf({ ...r, files }, r.updated)) fixed++
+  }
+  return fixed
 }
 
 async function syncNow(interactive) {
@@ -165,6 +188,8 @@ async function syncNow(interactive) {
     if (!navigator.onLine) throw Error('Offline. Notes will sync when you reconnect.')
     let root = await rootFolder()
     await pull(); await reload()
+    let fixed = await repair()
+    if (fixed) { await reload(); msg(fixed + (fixed === 1 ? ' note' : ' notes') + ' had missing photos restored from Drive.') }
     for (let r of all.filter(r => r.updated > (r.synced || 0))) {
       let rem
       try { rem = await push(r, root) } catch (e) {

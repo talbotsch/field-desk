@@ -5,6 +5,10 @@ const fail=e=>{msg('Could not complete action. '+(e.message||e));scrollTo(0,0)}
 window.onunhandledrejection=e=>fail(e.reason)
 window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=true}}
 function run(fn){return new Promise((ok,no)=>{let t=db.transaction('notes','readwrite'),q=fn(t.objectStore('notes'));t.oncomplete=()=>ok(q?.result);t.onabort=()=>no(t.error)})}
+// iPhone Safari can lose a photo when a note read from storage is written back with the same file objects.
+// Copy every attachment into memory before each write. A file that can no longer be read is kept as it is, and sync repairs it from Drive.
+async function solid(r){if(!r?.files)return r;let files=[];for(let f of r.files){try{files.push(new File([await f.arrayBuffer()],f.name,{type:f.type,lastModified:f.lastModified}))}catch{files.push(f)}}return {...r,files}}
+async function readable(f){try{await f.slice(0,16).arrayBuffer();return true}catch{return false}}
 let open=indexedDB.open('fielddesk',1)
 open.onupgradeneeded=()=>open.result.createObjectStore('notes',{keyPath:'id'})
 open.onerror=()=>fail(open.error)
@@ -48,7 +52,7 @@ if(!files.length&&!(obj.title||obj.text||obj.link||obj.raw))return alert('Add a 
 if(obj.link&&!/^https?:\/\//i.test(obj.link))return alert('Use a full http or https URL.')
 if(r.state==='Reviewed')obj.state='Inbox';await put(obj)}
 }
-async function put(r){let cur=all.find(o=>o.id===r.id);if(cur)r={...r,remote:cur.remote,synced:cur.synced};await run(s=>s.put(r));await reload();view(r);syncSoon()}
+async function put(r){let cur=all.find(o=>o.id===r.id);if(cur)r={...r,remote:cur.remote,synced:cur.synced};r=await solid(r);await run(s=>s.put(r));await reload();view(r);syncSoon()}
 function view(r){let related=all.filter(o=>o.id!==r.id&&tags(o).some(t=>tags(r).includes(t)))
 page('<article><div class=row><button id=back>Field notes</button><button id=edit>Edit</button></div><div class="meta line">'+date(r)+' / '+r.state+' / '+esc(r.tags)+'</div><h1>'+esc(title(r))+'</h1><div id=media class=photos></div><p class=prose>'+esc(r.text||r.raw)+'</p>'+(r.link?'<a target=_blank rel=noreferrer href="'+esc(r.link)+'">Open source</a>':'')+(r.text?'<details><summary>Original observation</summary><p class=prose>'+esc(r.raw)+'</p></details>':'')+'<div class="line row left"><button class=dark id=approve>'+(r.state==='Inbox'?'Mark reviewed':'Move to inbox')+'</button>'+(r.state!=='Archive'?'<button id=archive>Archive</button>':'')+'<button id=export>Export ZIP</button></div><p><small>Review stays private. Export includes raw material.</small></p><div id=related></div></article>')
 media(r.files);$('#back').onclick=()=>{tab=r.state;query='';home()};$('#edit').onclick=()=>edit(r);$('#approve').onclick=()=>put({...r,state:r.state==='Inbox'?'Reviewed':'Inbox',updated:Date.now()});if($('#archive'))$('#archive').onclick=()=>put({...r,state:'Archive',updated:Date.now()});$('#export').onclick=()=>backup([r])
