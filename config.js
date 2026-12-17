@@ -8,5 +8,8 @@ window.FIELD_DESK_CONFIG = {
   // Name of the folder created at the top of your Drive.
   driveFolderName: 'Field Desk',
   // false: photos over 1.5 MB or 2400 px are saved as a 2400 px JPEG. true: keep originals.
-  keepFullPhotos: false
+  keepFullPhotos: false,
+  // 'openstreetmap': new notes look up the street and neighbourhood for your location (only the coordinates are sent).
+  // 'off': the position stays on the phone and you type the place name.
+  placeLookup: 'openstreetmap'
 }

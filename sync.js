@@ -94,7 +94,9 @@ async function rootFolder() {
   return id
 }
 
-const noteMd = (r, files) => ['# ' + title(r), date(r) + ' · ' + r.state, r.tags, r.text || r.raw, r.link, '## Original', r.raw, ...files.map(f => '[Attachment](' + encodeURI(f.path) + ')')].join('\n\n')
+const noteMd = (r, files) => ['# ' + title(r), [date(r), place(r), r.state].filter(Boolean).join(' · '), r.tags, r.text || r.raw,
+  ...(links(r).length ? ['## Sources', links(r).map(l => '- ' + (l.label ? '[' + l.label + '](' + l.url + ')' : l.url)).join('\n')] : []),
+  '## Original', r.raw, ...files.map((f, i) => '[' + ((r.caps || [])[i] || 'Attachment') + '](' + encodeURI(f.path) + ')')].filter(Boolean).join('\n\n')
 const folderName = r => new Date(r.created).toLocaleDateString('en-CA') + ' ' + title(r).slice(0, 60).replace(/[\/\\]/g, '-') + ' · ' + r.id.slice(0, 8)
 
 // Upload one note. Attachments already in Drive (same name, size and type) are not sent again.
