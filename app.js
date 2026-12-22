@@ -5,7 +5,7 @@ let db, all = [], urls = [], tab = 'Inbox', query = '', rec, dirty = false, edit
 const msg = t => $('#msg').textContent = t
 const date = r => new Date(r.created).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 const when = t => new Date(t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-const title = r => r.title || r.raw.trim().split(/\s+/).slice(0, 8).join(' ') || 'Untitled observation'
+const title = r => r.title || r.raw.trim().split(/\s+/).slice(0, 8).join(' ') || r.map && place(r).split(',')[0] || 'Untitled observation'
 const tags = r => r.tags.toLowerCase().split(',').map(x => x.trim()).filter(Boolean)
 const plain = s => String(s || '').replace(/^\s*(>|##)\s*/gm, '').replace(/\*\*|(^|\s)[*_]|[*_](?=\s|$)/g, '$1')
 
@@ -14,12 +14,43 @@ const plain = s => String(s || '').replace(/^\s*(>|##)\s*/gm, '').replace(/\*\*|
 const loose = u => typeof u === 'string' && /^https?:\/\//i.test(u)
 const isUrl = u => loose(u) && !/\s/.test(u)
 const links = r => Array.isArray(r.links) ? r.links : r.link ? [{ url: r.link, label: '' }] : []
-const host = u => { try { return new URL(u).hostname.replace(/^www\./, '') } catch { return u } }
+const host = u => { if (isMap(u)) return 'Google Maps'; try { return new URL(u).hostname.replace(/^www\./, '') } catch { return u } }
 const fixUrl = u => { u = String(u || '').trim(); return !u || /^[a-z][\w+.-]*:/i.test(u) ? u : 'https://' + u.replace(/^\/+/, '') }
 
-// Place: a name you can edit, plus the position it came from (geo), which opens Apple Maps.
+// Place: a name you can edit. It opens in Google Maps: the link it was pasted from (map), else a pin at its position (geo),
+// else a search for the name.
 const place = r => typeof r.place === 'string' ? r.place : ''
-const mapUrl = r => 'https://maps.apple.com/?' + (r.geo ? 'll=' + r.geo.lat + ',' + r.geo.lon + '&' : '') + 'q=' + encodeURIComponent(place(r) || 'Field note')
+const mapUrl = r => r.map || 'https://www.google.com/maps' + (r.geo || place(r) ? '/search/?api=1&query=' + encodeURIComponent(r.geo ? r.geo.lat + ',' + r.geo.lon : place(r)) : '')
+
+// Google Maps links. A full link, from a browser's address bar, carries the place's name and position. The short link
+// the phone app copies (maps.app.goo.gl) carries neither, and Google does not let a web page look behind it.
+function isMap(u) {
+  try {
+    let p = new URL(u), h = p.hostname.replace(/^www\./, ''), google = /^(maps\.)?google\.(com|[a-z]{2}|com?\.[a-z]{2})$/.test(h)
+    return h === 'maps.app.goo.gl' || google && h.startsWith('maps.') || (google || h === 'goo.gl') && /^\/maps(\/|$)/.test(p.pathname)
+  } catch { return false }
+}
+const latLon = s => { let m = /^\s*(?:loc:)?(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)\s*$/.exec(s || ''); return m && Math.abs(m[1]) <= 90 && Math.abs(m[2]) <= 180 ? { lat: +(+m[1]).toFixed(6), lon: +(+m[2]).toFixed(6) } : null }
+// { url, name, geo, street } from a Google Maps link or copied coordinates; null when the text holds neither.
+function readMap(text) {
+  let t = String(text || ''), u = (t.match(/https?:\/\/[^\s<>"]+/i) || [''])[0]
+  if (!u) { let g = latLon(t); return g && { url: mapUrl({ geo: g }), name: '', geo: g, street: '' } }
+  if (!isMap(u)) return null
+  let p = new URL(u), words = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')).trim() } catch { return '' } }
+  for (let k of ['entry', 'g_ep', 'g_st', 'lucs']) p.searchParams.delete(k) // tracking, not part of the place
+  let path = p.pathname.replace(/%21/g, '!').replace(/%40/g, '@').replace(/%2C/gi, ','), at = path.match(/@(-?\d+\.\d+,-?\d+\.\d+)/), pin = [...path.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)].pop()
+  let q = p.searchParams.get('query') || p.searchParams.get('q') || words((path.match(/^\/maps\/(?:place|search)\/([^/@][^/]*)/) || [])[1] || '')
+  let name = latLon(q) || /\d°/.test(q) || /^[2-9A-Z]{4,8}\+[2-9A-Z]{2,3}\b/.test(q) ? '' : q, street = ''
+  if (/@[^/]*,3a,/.test(path) && /!1e1(!|$)/.test(path) || p.searchParams.get('map_action') === 'pano') {
+    let d = path.match(/!5s(\d{4})(\d\d)\d\dT/)
+    street = 'Street View' + (d ? ', ' + new Date(+d[1], d[2] - 1).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }) : '')
+  }
+  // The @ numbers are where the map was looking, so they count only when the link is just a view or a Street View.
+  let geo = latLon(q) || (pin && latLon(pin[1] + ',' + pin[2])) || latLon(p.searchParams.get('viewpoint')) || (at && (street || /^\/maps\/@/.test(path)) ? latLon(at[1]) : null)
+  if (!name && !geo) name = t.slice(0, t.indexOf(u)).split('\n').map(x => x.trim().replace(/:$/, '')).filter(x => x && !/^[\d\s()+.·★-]+$/.test(x)).join(', ').slice(0, 120)
+  return { url: p.href, name, geo, street }
+}
+const mapName = u => { let m = readMap(u); return m ? [m.name, m.street].filter(Boolean).join(' · ') : '' }
 
 const fail = e => { msg('Could not complete action. ' + (e.message || e)); scrollTo(0, 0) }
 window.onunhandledrejection = e => fail(e.reason)
@@ -43,6 +74,7 @@ const validNote = r => !!r && /^[a-f0-9-]{36}$/.test(r.id) && ['Reviewed', 'Inbo
   && (r.caps == null || Array.isArray(r.caps) && r.caps.every(c => typeof c === 'string'))
   && (r.place == null || typeof r.place === 'string')
   && (r.geo == null || Number.isFinite(r.geo.lat) && Number.isFinite(r.geo.lon))
+  && (r.map == null || r.map === '' || loose(r.map))
 async function shrink(f) {
   if (FD.keepFullPhotos || !f.type.startsWith('image/') || /gif|svg/.test(f.type)) return f
   try {
@@ -80,7 +112,7 @@ function resume(d) {
 }
 async function showDrafts() {
   let ds = await listDrafts(), box = $('#drafts'); if (!box || screen !== 'home') return
-  box.innerHTML = ds.map(d => '<div class="draftbar row"><span><small>UNSAVED CAPTURE · ' + when(d.saved) + '</small><br>' + esc(title({ title: d.fields.title, raw: d.fields.raw || '' })) + '</span><span class=row><button class=dark data-resume="' + d.id + '">Resume</button><button data-discard="' + d.id + '">Discard</button></span></div>').join('')
+  box.innerHTML = ds.map(d => '<div class="draftbar row"><span><small>UNSAVED CAPTURE · ' + when(d.saved) + '</small><br>' + esc(title({ ...d.fields, raw: d.fields.raw || '' })) + '</span><span class=row><button class=dark data-resume="' + d.id + '">Resume</button><button data-discard="' + d.id + '">Discard</button></span></div>').join('')
   box.onclick = async e => {
     let b = e.target.closest('button'); if (!b) return
     if (b.dataset.resume) resume(ds.find(d => d.id === b.dataset.resume))
@@ -97,7 +129,7 @@ function home() {
   $('nav input').oninput = e => { query = e.target.value; list() }
   list(); drawTagRow(); showDrafts()
 }
-const hay = r => [title(r), r.raw, r.text, r.tags, place(r), ...links(r).flatMap(l => [l.url, l.label]), ...(r.caps || [])].join(' ').toLowerCase()
+const hay = r => [title(r), r.raw, r.text, r.tags, place(r), ...links(r).flatMap(l => [l.url, l.label, mapName(l.url)]), ...(r.caps || [])].join(' ').toLowerCase()
 function list() {
   let q = query.toLowerCase(), rows = all.filter(r => (tab === 'All' || tab === r.state) && hay(r).includes(q))
   if (!all.length && !query && tab === 'Inbox') { $('#list').innerHTML = '<div class=hero>' + art + '<div><small>PRIVATE NOTEBOOK</small><h2>Start with a detail.</h2><p>Photograph a doorway, record a thought or keep a link. You can sort it out later.</p><button class=dark>Make a field note</button></div></div>'; $('.hero button').onclick = () => edit(); return }
@@ -153,7 +185,8 @@ function tidy(s) {
 
 // Street and neighbourhood for a position, from OpenStreetMap's free lookup. Only the coordinates are sent.
 // Set placeLookup: 'off' in config.js to keep positions on the phone; you then type place names yourself.
-async function placeName(g) {
+// With a name already known from Google Maps, only the town is added to it.
+async function placeName(g, known = '') {
   if (FD.placeLookup === 'off' || !navigator.onLine) return ''
   try {
     let r = await fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&lat=' + g.lat + '&lon=' + g.lon + '&accept-language=' + encodeURIComponent(navigator.language || 'en'))
@@ -161,6 +194,7 @@ async function placeName(g) {
     let j = await r.json(), a = j.address || {}
     let road = a.road || a.pedestrian || a.footway || a.path || a.square, area = a.neighbourhood || a.quarter || a.suburb || a.city_district
     let town = a.city || a.town || a.village || a.hamlet || a.municipality || a.county, poi = j.name && j.name !== road ? j.name : ''
+    if (known) return town && !known.toLowerCase().includes(town.toLowerCase()) ? known + ', ' + town : known
     return [...new Set((poi ? [poi, road, town] : [road, area, town]).filter(Boolean))].join(', ')
   } catch { return '' }
 }
@@ -190,13 +224,17 @@ async function photoGeo(f) {
 
 function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now(), files: [], raw: '', title: '', tags: '', text: '', link: '' }, resumed = false) {
   let files = [...r.files], caps = files.map((f, i) => (r.caps || [])[i] || ''), src = links(r).map(l => ({ url: l.url, label: l.label || '' }))
-  let geo = r.geo || null, placeTyped = !!place(r), photoPlaced = false, isNew = !all.some(o => o.id === r.id), draftTimer
+  let isNew = !all.some(o => o.id === r.id), draftTimer
+  // The place: its position (geo), its Google Maps link (map) and where it came from: 'here', 'photo', 'maps' or 'typed'.
+  // auto is the name filled in for the position (null while it is looked up); turn drops a lookup that ends after the place changed.
+  let geo = r.geo || null, map = r.map || '', from = place(r) ? 'typed' : '', auto = geo ? place(r) : '', unnamed = false, turn = 0
   page(`<article><div class=row><button id=back>Cancel</button><small>${date(r)}</small><button class=dark id=save>Save note</button></div>
 <div class=actions><label class=btn>＋ Photos / files<input hidden multiple type=file accept="image/*,audio/*,application/pdf" id=files></label><button id=record>● Record audio</button></div>
 <textarea id=raw aria-label="Observation" placeholder="What caught your eye? Use keyboard dictation for text.">${esc(r.raw)}</textarea>
 <small>Kept on this device as you go, even if the app closes. Recordings are saved as audio only.</small>
 <div class=editmedia id=media></div>
 <label for=place>Place</label><div class=row><input id=place value="${esc(place(r))}" placeholder="Street, neighbourhood, city" autocomplete=off><button id=locate>◎ Locate</button></div><small id=placeinfo></small>
+<div class="row left maprow"><small>Google Maps</small><a class=btn id=openmap target=_blank rel=noreferrer href="https://www.google.com/maps">Open</a><button id=pastemap>Paste link</button><button class=clean id=unlink hidden>Remove link</button></div>
 <label for=title>Title · optional</label><input id=title value="${esc(r.title)}">
 <label for=tags>Tags · comma separated</label><input id=tags value="${esc(r.tags)}" placeholder="lettering, façades"><div id=suggestions class="row left"></div>
 <label>Sources</label><div id=sources></div><div class="row left"><button id=addlink>＋ Add link</button><button id=paste>Paste link</button></div>
@@ -206,7 +244,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
 <div class="line row"><small>Private · ${r.state}</small><button class=dark id=done>Save note</button></div></article>`)
   editing = true; editingId = r.id; if (resumed) dirty = true
   const here = () => editing && editingId === r.id
-  const info = t => { if (here()) $('#placeinfo').textContent = t }
+  const info = t => { if (here()) { $('#placeinfo').textContent = t; $('#unlink').hidden = !map } }
   const drawMedia = () => {
     let lead = files.findIndex(f => f.type.startsWith('image/'))
     $('#media').innerHTML = files.map((f, i) => {
@@ -219,10 +257,10 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
         + '<button class=clean data-rm=' + i + '>Remove</button></div></div></figure>'
     }).join('')
   }
-  const drawSrc = () => { $('#sources').innerHTML = src.map((l, i) => '<div class=src><input class=url data-s=' + i + ' type=url inputmode=url placeholder="https://…" value="' + esc(l.url) + '"><div class=row><input class=lab data-s=' + i + ' placeholder="Label · optional" value="' + esc(l.label) + '"><button class=clean data-xs=' + i + '>Remove</button></div></div>').join('') }
+  const drawSrc = () => { $('#sources').innerHTML = src.map((l, i) => '<div class=src><input class=url data-s=' + i + ' type=url inputmode=url placeholder="https://…" value="' + esc(l.url) + '"><div class=row><input class=lab data-s=' + i + ' placeholder="' + (isMap(l.url) && !mapName(l.url) ? 'Name of this place' : 'Label · optional') + '" value="' + esc(l.label) + '"><button class=clean data-xs=' + i + '>Remove</button></div></div>').join('') }
   const collect = () => {
-    let o = { raw: $('#raw').value.trim(), title: $('#title').value.trim(), tags: $('#tags').value.trim(), text: $('#text').value.trim(), place: $('#place').value.trim(), caps: caps.map(c => (c || '').trim()) }
-    o.geo = o.place ? geo : null
+    let o = { raw: $('#raw').value.trim(), title: $('#title').value.trim(), tags: $('#tags').value.trim(), text: $('#text').value.trim(), place: $('#place').value.trim() || (unnamed ? 'Google Maps place' : ''), caps: caps.map(c => (c || '').trim()) }
+    o.map = o.place ? map : ''; o.geo = o.place && pinned(o.place) ? geo : null
     o.links = src.map(l => ({ url: fixUrl(l.url), label: l.label.trim() })).filter(l => l.url); o.link = o.links[0]?.url || ''
     return o
   }
@@ -231,26 +269,49 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   const saveFiles = () => { let snap = [...files]; queueDraftWrite(async () => { let copies = (await solid({ files: snap })).files; await draftOp(s => s.put({ kind: 'f', id: r.id, files: copies }, 'f:' + r.id)) }) }
   const changed = () => { dirty = true; drawMedia(); saveFiles(); queueDraft() }
   draftFlush = () => { clearTimeout(draftTimer); saveText() }
-  const usePosition = async (g, how, mark) => {
-    geo = g; if (mark) dirty = true
+  // Editing the filled-in name keeps its pin. Typing a different place drops the pin, and the place then opens as a search.
+  // The town is left out of the comparison: two places in one city share it.
+  const pinned = v => {
+    if (!geo || auto === null && !map) return false
+    if (map || !auto) return true
+    let words = s => s.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || [], own = words(auto.split(',').slice(0, -1).join(' ') || auto)
+    return words(v).some(w => own.includes(w))
+  }
+  const usePosition = async (g, how, { source = 'here', mark = true, link = '', name = '' } = {}) => {
+    let mine = ++turn; geo = g; map = link; from = source; auto = null; unnamed = false; if (mark) dirty = true
+    if (name) $('#place').value = name
     info(how + ' · looking up the place…')
-    let name = await placeName(g)
-    if (!here()) return
-    if (name && !placeTyped) $('#place').value = name
-    info(name ? how + ' · edit as needed · place names © OpenStreetMap' : how + ' · type the place name')
+    let found = name.includes(',') ? '' : await placeName(g, name)
+    if (!here() || mine !== turn) return
+    auto = found || name
+    if (auto) $('#place').value = auto
+    info(how + (auto ? ' · edit as needed' : ' · type the place name') + (found && found !== name ? ' · place names © OpenStreetMap' : ''))
     queueDraft()
   }
   const locate = mark => {
     if (!navigator.geolocation) return info('Location is not available here. Type the place.')
+    let mine = ++turn
     info('Finding your location…')
-    navigator.geolocation.getCurrentPosition(p => { if (here()) usePosition({ lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6) }, 'From your location', mark) },
-      e => info(e.code === 1 ? 'Location is off for Field Desk. Type the place, or allow location for it in Settings.' : 'Could not find your location. Type the place.'),
+    navigator.geolocation.getCurrentPosition(p => { if (here() && mine === turn) usePosition({ lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6) }, 'From your location', { mark }) },
+      e => { if (mine === turn) info(e.code === 1 ? 'Location is off for Field Desk. Type the place, or allow location for it in Settings.' : 'Could not find your location. Type the place.') },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 120000 })
   }
+  // A Google Maps link (or copied coordinates) becomes the place. Returns false when the text holds neither.
+  const useMap = text => {
+    let m = readMap(text); if (!m) return false
+    if (m.geo) { usePosition(m.geo, 'Linked to Google Maps', { source: 'maps', link: m.url, name: m.name }); return true }
+    turn++; map = m.url; geo = null; auto = ''; unnamed = false; dirty = true
+    if (m.name) $('#place').value = m.name
+    else if (from !== 'typed') { $('#place').value = ''; unnamed = true }
+    info(m.name ? 'Linked to Google Maps · edit as needed' : unnamed ? 'Google Maps link kept. It does not carry the name, so type it above.' : 'Linked to Google Maps · check that the name matches')
+    from = 'maps'; queueDraft(); if (unnamed) $('#place').focus()
+    return true
+  }
+  const clip = async otherwise => { try { return (await navigator.clipboard.readText()).trim() } catch { alert('Could not read the clipboard. ' + otherwise); return null } }
   drawMedia(); drawSrc()
   $('article').oninput = e => {
     let t = e.target; dirty = true
-    if (t.id === 'place') { placeTyped = !!t.value.trim(); if (!placeTyped) geo = null }
+    if (t.id === 'place') { let v = t.value.trim(); turn++; from = 'typed'; unnamed = false; info(!v ? 'No place will be saved.' : map ? 'Linked to Google Maps' : pinned(v) ? 'Keeps its pin in Google Maps' : 'Opens as a Google Maps search for this name') }
     if (t.dataset.c != null) caps[+t.dataset.c] = t.value
     if (t.dataset.s != null) src[+t.dataset.s][t.classList.contains('url') ? 'url' : 'label'] = t.value
     queueDraft()
@@ -265,19 +326,27 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   $('#sources').onclick = e => { let b = e.target.closest('[data-xs]'); if (!b) return; src.splice(+b.dataset.xs, 1); dirty = true; drawSrc(); queueDraft() }
   $('#addlink').onclick = () => { src.push({ url: '', label: '' }); drawSrc(); $$('#sources .url').pop().focus() }
   $('#paste').onclick = async () => {
-    let t = ''
-    try { t = (await navigator.clipboard.readText()).trim() } catch { return alert('Could not read the clipboard. Tap ＋ Add link and paste into the box instead.') }
-    let u = fixUrl((t.match(/https?:\/\/\S+/i) || [t])[0])
+    let t = await clip('Tap ＋ Add link and paste into the box instead.'); if (t == null || !here()) return
+    let m = readMap(t), u = m ? m.url : fixUrl((t.match(/https?:\/\/\S+/i) || [t])[0])
     if (!isUrl(u)) return alert('The clipboard does not hold a web link. Copy the link first, then tap Paste link.')
-    src.push({ url: u, label: '' }); dirty = true; drawSrc(); queueDraft()
+    src.push({ url: u, label: m ? [m.name, m.street].filter(Boolean).join(' · ') : '' }); dirty = true; drawSrc(); queueDraft()
+    if (m && !m.name && !m.street) $$('#sources .lab').pop().focus()
   }
-  $('#locate').onclick = () => { placeTyped = false; locate(true) }
+  $('#locate').onclick = () => locate(true)
+  $('#openmap').onclick = () => { $('#openmap').href = mapUrl(collect()); info('In Google Maps tap Share, then Copy link. Back here, tap Paste link.') }
+  $('#pastemap').onclick = async () => {
+    let t = await clip('Press and hold in the Place box and paste there instead.'); if (t == null || !here()) return
+    if (!useMap(t)) alert('The clipboard does not hold a Google Maps link. In Google Maps tap Share, then Copy link, then come back and tap Paste link.')
+  }
+  $('#place').onpaste = e => { if (useMap(e.clipboardData?.getData('text'))) e.preventDefault() }
+  $('#unlink').onclick = () => { turn++; map = ''; geo = null; auto = ''; dirty = true; info($('#place').value.trim() ? 'Opens as a Google Maps search for this name' : ''); queueDraft() }
+  if (map) info('Linked to Google Maps')
   $('#back').onclick = () => { if (leave()) home() }
   $('#files').onchange = async e => {
     let picked = [...e.target.files]; e.target.value = ''; if (!picked.length) return
     msg('Preparing ' + picked.length + ' file' + (picked.length > 1 ? 's' : '') + '…')
     for (let f of picked) {
-      if (!placeTyped && !photoPlaced && f.type.startsWith('image/')) { let g = await photoGeo(f); if (g) { photoPlaced = true; usePosition(g, 'From the photo’s location', true) } }
+      if ((!from || from === 'here') && f.type.startsWith('image/')) { let g = await photoGeo(f); if (g && (!from || from === 'here')) usePosition(g, 'From the photo’s location', { source: 'photo' }) }
       files.push(await shrink(f)); caps.push('')
     }
     msg(''); if (here()) changed()
@@ -303,7 +372,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   $('#done').onclick = $('#save').onclick = async () => {
     if (rec) return alert('Stop recording first.')
     let o = collect(), bad = o.links.find(l => !isUrl(l.url))
-    if (!files.length && !(o.title || o.text || o.raw || o.links.length)) return alert('Add a thought, link or file first.')
+    if (!files.length && !(o.title || o.text || o.raw || o.links.length || o.map)) return alert('Add a thought, link or file first.')
     if (bad) return alert('This source needs a full web address: ' + bad.url)
     let obj = { ...r, ...o, files, updated: Date.now() }
     if (r.state === 'Reviewed') obj.state = 'Inbox'
@@ -322,7 +391,7 @@ function view(r, back) {
     + '<h1>' + esc(title(r)) + '</h1>'
     + (tags(r).length ? '<div class="tags row left">' + tags(r).map(t => '<button class=tag data-tag="' + esc(t) + '">' + esc(t) + '</button>').join('') + '</div>' : '')
     + '<div id=media class=photos></div><div class=prose>' + prose(r.text || r.raw) + '</div>'
-    + (src.length ? '<div class=sources><small>SOURCES</small><ol>' + src.map(l => '<li><a target=_blank rel=noreferrer href="' + esc(l.url) + '">' + esc(l.label || host(l.url)) + '</a>' + (l.label ? ' <small>' + esc(host(l.url)) + '</small>' : '') + '</li>').join('') + '</ol></div>' : '')
+    + (src.length ? '<div class=sources><small>SOURCES</small><ol>' + src.map(l => { let n = l.label || mapName(l.url); return '<li><a target=_blank rel=noreferrer href="' + esc(l.url) + '">' + esc(n || host(l.url)) + '</a>' + (n ? ' <small>' + esc(host(l.url)) + '</small>' : '') + '</li>' }).join('') + '</ol></div>' : '')
     + (r.text ? '<details><summary>Original observation</summary><p class=raw>' + esc(r.raw) + '</p></details>' : '')
     + '<div class="line row left"><button class=dark id=approve>' + (r.state === 'Inbox' ? 'Mark reviewed' : 'Move to inbox') + '</button>' + (r.state !== 'Archive' ? '<button id=archive>Archive</button>' : '') + '<button id=export>Export ZIP</button></div><p><small>Review stays private. Export includes raw material.</small></p><div id=related></div></article>')
   screen = 'view'; showMedia(r)
@@ -387,6 +456,7 @@ $('#tools').onclick = () => {
     + '<h2>Install on iPhone</h2><p>Open this address in Safari. Tap Share, then Add to Home Screen. Choose Open as Web App if offered. Launch from the new icon while online and wait for “Offline ready” before taking notes.</p><p>On desktop use your browser’s install option if available. Each installation keeps its own notes; connect Drive and sync to bring them across.</p>'
     + '<h2>Capture & review</h2><p>Use keyboard dictation in the observation box for text, or record audio while the app stays open. Your keyboard may use its own speech service. A capture is kept on this device as you go: if the app closes, it waits on the home screen to resume.</p>'
     + '<p>New notes ask for your location. The street and neighbourhood come from OpenStreetMap, which receives only the coordinates; a photo that carries its own location is used instead. Edit the place as you like, or clear it to keep no location.</p>'
+    + '<p>A place opens in Google Maps. To use one from there, copy its link (Share, then Copy link) and tap Paste link under the Place box. A link from a browser’s address bar brings its name with it; the short link from the phone app does not, so type the name. A Google Maps link pasted under Sources is kept as a reference.</p>'
     + '<p>Tidy from observation copies your observation into the draft with clean spacing and paragraphs. In the draft a blank line starts a paragraph, &gt; makes a pull quote, ## a subhead, *italic* and **bold**. Add as many sources as you need. Tap a tag to see every note with it, and tap a photo to see it full screen. Large photos are saved as 2400 px JPEGs.</p>'
     + '<p>Drive sync sends notes only to your own Drive folder. Apart from the place lookup, no outside service is connected.</p></article>')
   $('#back').onclick = home

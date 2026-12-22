@@ -94,8 +94,9 @@ async function rootFolder() {
   return id
 }
 
-const noteMd = (r, files) => ['# ' + title(r), [date(r), place(r), r.state].filter(Boolean).join(' · '), r.tags, r.text || r.raw,
-  ...(links(r).length ? ['## Sources', links(r).map(l => '- ' + (l.label ? '[' + l.label + '](' + l.url + ')' : l.url)).join('\n')] : []),
+const mdLink = (t, u) => '[' + t.replace(/[[\]]/g, '\\$&') + '](' + u.replace(/\(/g, '%28').replace(/\)/g, '%29') + ')'
+const noteMd = (r, files) => ['# ' + title(r), [date(r), place(r) && mdLink(place(r), mapUrl(r)), r.state].filter(Boolean).join(' · '), r.tags, r.text || r.raw,
+  ...(links(r).length ? ['## Sources', links(r).map(l => { let n = l.label || mapName(l.url); return '- ' + (n ? mdLink(n, l.url) : l.url) }).join('\n')] : []),
   '## Original', r.raw, ...files.map((f, i) => '[' + ((r.caps || [])[i] || 'Attachment') + '](' + encodeURI(f.path) + ')')].filter(Boolean).join('\n\n')
 const folderName = r => new Date(r.created).toLocaleDateString('en-CA') + ' ' + title(r).slice(0, 60).replace(/[\/\\]/g, '-') + ' · ' + r.id.slice(0, 8)
 
