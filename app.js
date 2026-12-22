@@ -198,6 +198,37 @@ async function placeName(g, known = '') {
     return [...new Set((poi ? [poi, road, town] : [road, area, town]).filter(Boolean))].join(', ')
   } catch { return '' }
 }
+// Google's places: names near a position, and suggestions as you type. Needs a Google Maps key, entered under Archive & setup.
+// The key stays in this browser: it is not in the app's public files, the Drive copies or the backups.
+const mapsKey = () => localStorage.fdMapsKey || ''
+async function google(path, mask, body, key = mapsKey()) {
+  let r = await fetch('https://places.googleapis.com/v1/' + path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, ...(mask ? { 'X-Goog-FieldMask': mask } : {}) }, body: body && JSON.stringify(body) })
+  let j = await r.json().catch(() => ({}))
+  if (!r.ok) throw Error(j.error?.message || 'Google Maps answered ' + r.status)
+  return j
+}
+// "Name, street, town" from a Google place.
+function googleName(p, name) {
+  let part = (...ts) => { for (let t of ts) { let c = (p.addressComponents || []).find(c => c.types?.includes(t)); if (c) return c.longText } }
+  let road = part('route'), town = part('locality', 'postal_town', 'administrative_area_level_3', 'administrative_area_level_2')
+  return { full: [...new Set([name, road, town].filter(Boolean))].join(', '), street: road ? [...new Set([road, part('neighborhood', 'sublocality'), town].filter(Boolean))].join(', ') : '' }
+}
+// Places around a position, nearest first, then the street itself.
+async function googleNear(g) {
+  let j = await google('places:searchNearby', 'places.displayName,places.addressComponents,places.googleMapsUri', { maxResultCount: 6, rankPreference: 'DISTANCE', languageCode: navigator.language || 'en', locationRestriction: { circle: { center: { latitude: g.lat, longitude: g.lon }, radius: 80 } } })
+  let rows = (j.places || []).filter(p => p.displayName?.text).map(p => ({ main: p.displayName.text, name: googleName(p, p.displayName.text).full, street: googleName(p).street, map: p.googleMapsUri || '', geo: g }))
+  let street = rows.find(x => x.street)?.street
+  return street ? [...rows, { main: street, sub: 'Just the street', name: street, map: '', geo: g }] : rows
+}
+async function googleSuggest(input, near, sessionToken) {
+  let j = await google('places:autocomplete', '', { input, sessionToken, languageCode: navigator.language || 'en', ...(near ? { locationBias: { circle: { center: { latitude: near.lat, longitude: near.lon }, radius: 30000 } } } : {}) })
+  return (j.suggestions || []).map(x => x.placePrediction).filter(Boolean).slice(0, 5).map(p => ({ id: p.placeId, main: p.structuredFormat?.mainText?.text || p.text?.text || '', sub: p.structuredFormat?.secondaryText?.text || '' }))
+}
+async function googlePlace(x, sessionToken) {
+  let p = await google('places/' + encodeURIComponent(x.id) + '?sessionToken=' + encodeURIComponent(sessionToken), 'location,addressComponents,googleMapsUri')
+  return { name: googleName(p, x.main).full, map: p.googleMapsUri || '', geo: p.location ? { lat: +p.location.latitude.toFixed(6), lon: +p.location.longitude.toFixed(6) } : null }
+}
+
 // The position saved inside a JPEG photo, if the phone kept it: { lat, lon } or null.
 async function photoGeo(f) {
   if (!/jpe?g/i.test(f.type)) return null
@@ -227,14 +258,16 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   let isNew = !all.some(o => o.id === r.id), draftTimer
   // The place: its position (geo), its Google Maps link (map) and where it came from: 'here', 'photo', 'maps' or 'typed'.
   // auto is the name filled in for the position (null while it is looked up); turn drops a lookup that ends after the place changed.
-  let geo = r.geo || null, map = r.map || '', from = place(r) ? 'typed' : '', auto = geo ? place(r) : '', unnamed = false, turn = 0
+  let geo = r.geo || null, map = r.map || '', from = place(r) ? 'typed' : '', auto = place(r) === 'Google Maps place' ? '' : geo || map ? place(r) : '', unnamed = false, turn = 0
+  // Google's suggestions: what is listed, the places near the position, where to search around, and the search session (for billing).
+  let options = [], nearby = [], near = geo, session = '', typing
   page(`<article><div class=row><button id=back>Cancel</button><small>${date(r)}</small><button class=dark id=save>Save note</button></div>
 <div class=actions><label class=btn>＋ Photos / files<input hidden multiple type=file accept="image/*,audio/*,application/pdf" id=files></label><button id=record>● Record audio</button></div>
 <textarea id=raw aria-label="Observation" placeholder="What caught your eye? Use keyboard dictation for text.">${esc(r.raw)}</textarea>
 <small>Kept on this device as you go, even if the app closes. Recordings are saved as audio only.</small>
 <div class=editmedia id=media></div>
-<label for=place>Place</label><div class=row><input id=place value="${esc(place(r))}" placeholder="Street, neighbourhood, city" autocomplete=off><button id=locate>◎ Locate</button></div><small id=placeinfo></small>
-<div class="row left maprow"><small>Google Maps</small><a class=btn id=openmap target=_blank rel=noreferrer href="https://www.google.com/maps">Open</a><button id=pastemap>Paste link</button><button class=clean id=unlink hidden>Remove link</button></div>
+<label for=place>Place</label><div class=row><input id=place value="${esc(place(r))}" placeholder="${mapsKey() ? 'Start typing a place' : 'Street, neighbourhood, city'}" autocomplete=off><button id=locate>◎ Locate</button></div><small id=placeinfo></small>
+<div id=places></div>
 <label for=title>Title · optional</label><input id=title value="${esc(r.title)}">
 <label for=tags>Tags · comma separated</label><input id=tags value="${esc(r.tags)}" placeholder="lettering, façades"><div id=suggestions class="row left"></div>
 <label>Sources</label><div id=sources></div><div class="row left"><button id=addlink>＋ Add link</button><button id=paste>Paste link</button></div>
@@ -244,7 +277,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
 <div class="line row"><small>Private · ${r.state}</small><button class=dark id=done>Save note</button></div></article>`)
   editing = true; editingId = r.id; if (resumed) dirty = true
   const here = () => editing && editingId === r.id
-  const info = t => { if (here()) { $('#placeinfo').textContent = t; $('#unlink').hidden = !map } }
+  const info = t => { if (here()) $('#placeinfo').textContent = t }
   const drawMedia = () => {
     let lead = files.findIndex(f => f.type.startsWith('image/'))
     $('#media').innerHTML = files.map((f, i) => {
@@ -260,7 +293,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   const drawSrc = () => { $('#sources').innerHTML = src.map((l, i) => '<div class=src><input class=url data-s=' + i + ' type=url inputmode=url placeholder="https://…" value="' + esc(l.url) + '"><div class=row><input class=lab data-s=' + i + ' placeholder="' + (isMap(l.url) && !mapName(l.url) ? 'Name of this place' : 'Label · optional') + '" value="' + esc(l.label) + '"><button class=clean data-xs=' + i + '>Remove</button></div></div>').join('') }
   const collect = () => {
     let o = { raw: $('#raw').value.trim(), title: $('#title').value.trim(), tags: $('#tags').value.trim(), text: $('#text').value.trim(), place: $('#place').value.trim() || (unnamed ? 'Google Maps place' : ''), caps: caps.map(c => (c || '').trim()) }
-    o.map = o.place ? map : ''; o.geo = o.place && pinned(o.place) ? geo : null
+    let keep = o.place && pinned(o.place); o.map = keep ? map : ''; o.geo = keep ? geo : null
     o.links = src.map(l => ({ url: fixUrl(l.url), label: l.label.trim() })).filter(l => l.url); o.link = o.links[0]?.url || ''
     return o
   }
@@ -269,24 +302,53 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   const saveFiles = () => { let snap = [...files]; queueDraftWrite(async () => { let copies = (await solid({ files: snap })).files; await draftOp(s => s.put({ kind: 'f', id: r.id, files: copies }, 'f:' + r.id)) }) }
   const changed = () => { dirty = true; drawMedia(); saveFiles(); queueDraft() }
   draftFlush = () => { clearTimeout(draftTimer); saveText() }
-  // Editing the filled-in name keeps its pin. Typing a different place drops the pin, and the place then opens as a search.
+  // Editing the filled-in name keeps its pin and link. Typing a different place drops them, and the place then opens as a search.
   // The town is left out of the comparison: two places in one city share it.
   const pinned = v => {
-    if (!geo || auto === null && !map) return false
-    if (map || !auto) return true
+    if (auto === null) return false
+    if (!auto || v === auto) return true
     let words = s => s.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || [], own = words(auto.split(',').slice(0, -1).join(' ') || auto)
     return words(v).some(w => own.includes(w))
   }
+  const showPlaces = (rows, heading) => {
+    options = rows; if (!here()) return
+    $('#places').innerHTML = rows.length ? '<small>' + heading + '</small>' + rows.map((x, i) => '<button data-p=' + i + '><span>' + esc(x.main) + '</span>' + (x.sub ? '<small>' + esc(x.sub) + '</small>' : '') + '</button>').join('') : ''
+  }
   const usePosition = async (g, how, { source = 'here', mark = true, link = '', name = '' } = {}) => {
-    let mine = ++turn; geo = g; map = link; from = source; auto = null; unnamed = false; if (mark) dirty = true
+    let mine = ++turn, found = '', by = '', trouble = ''; geo = near = g; map = link; from = source; auto = name || null; unnamed = false; nearby = []; showPlaces([]); if (mark) dirty = true
     if (name) $('#place').value = name
     info(how + ' · looking up the place…')
-    let found = name.includes(',') ? '' : await placeName(g, name)
+    if (!name && mapsKey() && navigator.onLine) {
+      try {
+        let rows = await googleNear(g); if (!here() || mine !== turn) return
+        if (rows.length) { nearby = rows; found = rows[0].name; by = 'Google Maps'; if (!link) map = rows[0].map }
+      } catch (e) { trouble = 'Google Maps: ' + e.message }
+    }
+    if (!found && !name.includes(',')) { found = await placeName(g, name); if (found && found !== name) by = 'place names © OpenStreetMap' }
     if (!here() || mine !== turn) return
     auto = found || name
     if (auto) $('#place').value = auto
-    info(how + (auto ? ' · edit as needed' : ' · type the place name') + (found && found !== name ? ' · place names © OpenStreetMap' : ''))
+    info([how, auto ? 'edit as needed' : 'type the place name', by, trouble].filter(Boolean).join(' · '))
+    if (nearby.length && (source === 'here' && mark || document.activeElement === $('#place'))) showPlaces(nearby, 'NEARBY · GOOGLE MAPS')
     queueDraft()
+  }
+  // Suggestions while typing, a moment after the last letter. A failed search leaves the typed name as it is.
+  const suggest = v => {
+    clearTimeout(typing); if (!mapsKey() || v.length < 2 || !navigator.onLine) return showPlaces([])
+    let mine = turn
+    typing = setTimeout(async () => {
+      session ||= crypto.randomUUID()
+      try { let rows = await googleSuggest(v, near, session); if (here() && mine === turn) { showPlaces(rows, 'GOOGLE MAPS') } }
+      catch (e) { if (here() && mine === turn) { showPlaces([]); info('Google Maps: ' + e.message) } }
+    }, 250)
+  }
+  const choose = async x => {
+    let mine = ++turn; clearTimeout(typing); showPlaces([]); from = 'maps'; unnamed = false; dirty = true
+    let set = p => { auto = p.name; geo = p.geo; map = p.map; $('#place').value = p.name; info('From Google Maps · edit as needed'); queueDraft() }
+    if (!x.id) return set(x)
+    let s = session; session = ''
+    set({ name: [x.main, x.sub].filter(Boolean).join(', '), geo: null, map: '' })
+    try { let p = await googlePlace(x, s); if (here() && mine === turn) set(p) } catch (e) { if (here() && mine === turn) info('Google Maps: ' + e.message) }
   }
   const locate = mark => {
     if (!navigator.geolocation) return info('Location is not available here. Type the place.')
@@ -300,7 +362,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   const useMap = text => {
     let m = readMap(text); if (!m) return false
     if (m.geo) { usePosition(m.geo, 'Linked to Google Maps', { source: 'maps', link: m.url, name: m.name }); return true }
-    turn++; map = m.url; geo = null; auto = ''; unnamed = false; dirty = true
+    turn++; map = m.url; geo = null; auto = m.name; unnamed = false; dirty = true; showPlaces([])
     if (m.name) $('#place').value = m.name
     else if (from !== 'typed') { $('#place').value = ''; unnamed = true }
     info(m.name ? 'Linked to Google Maps · edit as needed' : unnamed ? 'Google Maps link kept. It does not carry the name, so type it above.' : 'Linked to Google Maps · check that the name matches')
@@ -311,7 +373,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   drawMedia(); drawSrc()
   $('article').oninput = e => {
     let t = e.target; dirty = true
-    if (t.id === 'place') { let v = t.value.trim(); turn++; from = 'typed'; unnamed = false; info(!v ? 'No place will be saved.' : map ? 'Linked to Google Maps' : pinned(v) ? 'Keeps its pin in Google Maps' : 'Opens as a Google Maps search for this name') }
+    if (t.id === 'place') { let v = t.value.trim(); turn++; from = 'typed'; unnamed = false; info(''); suggest(v) }
     if (t.dataset.c != null) caps[+t.dataset.c] = t.value
     if (t.dataset.s != null) src[+t.dataset.s][t.classList.contains('url') ? 'url' : 'label'] = t.value
     queueDraft()
@@ -333,14 +395,9 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
     if (m && !m.name && !m.street) $$('#sources .lab').pop().focus()
   }
   $('#locate').onclick = () => locate(true)
-  $('#openmap').onclick = () => { $('#openmap').href = mapUrl(collect()); info('In Google Maps tap Share, then Copy link. Back here, tap Paste link.') }
-  $('#pastemap').onclick = async () => {
-    let t = await clip('Press and hold in the Place box and paste there instead.'); if (t == null || !here()) return
-    if (!useMap(t)) alert('The clipboard does not hold a Google Maps link. In Google Maps tap Share, then Copy link, then come back and tap Paste link.')
-  }
   $('#place').onpaste = e => { if (useMap(e.clipboardData?.getData('text'))) e.preventDefault() }
-  $('#unlink').onclick = () => { turn++; map = ''; geo = null; auto = ''; dirty = true; info($('#place').value.trim() ? 'Opens as a Google Maps search for this name' : ''); queueDraft() }
-  if (map) info('Linked to Google Maps')
+  $('#places').onclick = e => { let b = e.target.closest('[data-p]'); if (b) choose(options[+b.dataset.p]) }
+  $('#place').onfocus = () => { if (nearby.length && $('#place').value === auto && !options.length) showPlaces(nearby, 'NEARBY · GOOGLE MAPS') }
   $('#back').onclick = () => { if (leave()) home() }
   $('#files').onchange = async e => {
     let picked = [...e.target.files]; e.target.value = ''; if (!picked.length) return
@@ -453,13 +510,24 @@ async function restore(file) {
 $('#tools').onclick = () => {
   if (!leave()) return
   page('<article><button id=back>Field notes</button><h1>Archive & setup</h1><h2>Google Drive</h2><div id=drive>' + driveDetail() + '</div><h2>' + all.length + ' notes on this device</h2><p>' + (driveOn() && linked() ? 'Synced notes are also in your Drive folder. Notes waiting to sync exist only here.' : 'This browser holds your only copy until you export or connect Drive. Clearing site data or removing the app can erase notes.') + ' Back up now and then. ZIP files include original metadata, raw notes and recordings. Keep them private.</p><button class=dark id=backup>Download all (.zip)</button><label class=btn>Restore a Field Desk ZIP<input hidden id=import type=file accept=".zip"></label><small>Existing note IDs are skipped. Import only your own backups.</small><button id=source>Download app source</button>'
-    + '<h2>Install on iPhone</h2><p>Open this address in Safari. Tap Share, then Add to Home Screen. Choose Open as Web App if offered. Launch from the new icon while online and wait for “Offline ready” before taking notes.</p><p>On desktop use your browser’s install option if available. Each installation keeps its own notes; connect Drive and sync to bring them across.</p>'
+    + '<h2>Google Maps places</h2><div id=gmaps></div><h2>Install on iPhone</h2><p>Open this address in Safari. Tap Share, then Add to Home Screen. Choose Open as Web App if offered. Launch from the new icon while online and wait for “Offline ready” before taking notes.</p><p>On desktop use your browser’s install option if available. Each installation keeps its own notes; connect Drive and sync to bring them across.</p>'
     + '<h2>Capture & review</h2><p>Use keyboard dictation in the observation box for text, or record audio while the app stays open. Your keyboard may use its own speech service. A capture is kept on this device as you go: if the app closes, it waits on the home screen to resume.</p>'
-    + '<p>New notes ask for your location. The street and neighbourhood come from OpenStreetMap, which receives only the coordinates; a photo that carries its own location is used instead. Edit the place as you like, or clear it to keep no location.</p>'
-    + '<p>A place opens in Google Maps. To use one from there, copy its link (Share, then Copy link) and tap Paste link under the Place box. A link from a browser’s address bar brings its name with it; the short link from the phone app does not, so type the name. A Google Maps link pasted under Sources is kept as a reference.</p>'
+    + '<p>New notes ask for your location and fill in the place. Tap Locate to see what else is nearby, or start typing to search. With a Google Maps key the names come from Google Maps, which receives the position and what you type in the Place box; without one, the street and neighbourhood come from OpenStreetMap, which receives only the coordinates. A photo that carries its own location is used instead. Edit the place as you like, or clear it to keep no location. A place opens in Google Maps.</p>'
     + '<p>Tidy from observation copies your observation into the draft with clean spacing and paragraphs. In the draft a blank line starts a paragraph, &gt; makes a pull quote, ## a subhead, *italic* and **bold**. Add as many sources as you need. Tap a tag to see every note with it, and tap a photo to see it full screen. Large photos are saved as 2400 px JPEGs.</p>'
     + '<p>Drive sync sends notes only to your own Drive folder. Apart from the place lookup, no outside service is connected.</p></article>')
-  $('#back').onclick = home
+  $('#back').onclick = home; drawMapsKey()
   $('#source').onclick = async () => { let z = new JSZip(); for (let path of ['index.html', 'app.js', 'sync.js', 'config.js', 'zip.js', 'sw.js', 'manifest.webmanifest', '180.png', '192.png', '512.png', 'LICENSE.txt', 'SETUP.md']) { let response = await fetch(path); if (!response.ok) throw Error('Missing ' + path); z.file(path, await response.blob()) } let a = document.createElement('a'); a.href = URL.createObjectURL(await z.generateAsync({ type: 'blob' })); a.download = 'Field-Desk-source.zip'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000) }
   $('#backup').disabled = !all.length; $('#backup').onclick = () => backup(all); $('#import').onchange = e => restore(e.target.files[0])
+}
+function drawMapsKey(note = '') {
+  let k = mapsKey()
+  $('#gmaps').innerHTML = '<p>' + (k ? 'On. Key ending ' + esc(k.slice(-4)) + ' is saved on this device only.' : 'Paste a Google Maps key to have Locate and the Place box use Google’s places. It is saved on this device only.') + '</p>'
+    + (k ? '<button id=dropkey>Remove key</button>' : '<div class=row><input id=mapskey aria-label="Google Maps key" placeholder="Google Maps key" autocomplete=off autocapitalize=off spellcheck=false><button class=dark id=savekey>Save key</button></div>') + '<p id=keynote><small>' + esc(note) + '</small></p>'
+  if (k) return $('#dropkey').onclick = () => { delete localStorage.fdMapsKey; drawMapsKey('Key removed from this device.') }
+  $('#savekey').onclick = async () => {
+    let v = $('#mapskey').value.trim(); if (!v) return
+    $('#savekey').disabled = true
+    try { await google('places:autocomplete', '', { input: 'library' }, v); localStorage.fdMapsKey = v; if ($('#gmaps')) drawMapsKey('Google accepted the key.') }
+    catch (e) { if ($('#keynote')) { $('#keynote').innerHTML = '<small>Not saved. Google said: ' + esc(e.message) + '</small>'; $('#savekey').disabled = false } }
+  }
 }
