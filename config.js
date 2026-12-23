@@ -10,6 +10,7 @@ window.FIELD_DESK_CONFIG = {
   // false: photos over 1.5 MB or 2400 px are saved as a 2400 px JPEG. true: keep originals.
   keepFullPhotos: false,
   // 'openstreetmap': new notes look up the street and neighbourhood for your location (only the coordinates are sent).
-  // 'off': the position stays on the phone and you type the place name.
+  // Typing in the Place box also searches OpenStreetMap through photon.komoot.io.
+  // 'off': neither is used; the position stays on the phone and you type the place name.
   placeLookup: 'openstreetmap'
 }

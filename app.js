@@ -229,6 +229,34 @@ async function googlePlace(x, sessionToken) {
   return { name: googleName(p, x.main).full, map: p.googleMapsUri || '', geo: p.location ? { lat: +p.location.latitude.toFixed(6), lon: +p.location.longitude.toFixed(6) } : null }
 }
 
+// Suggestions without a key, from Photon, a free search over OpenStreetMap. It receives the typed text and the position
+// rounded to about a kilometre. It looks around you first, then everywhere if little turns up.
+async function freeSuggest(input, near) {
+  let ask = async (local, text = input) => {
+    let q = new URLSearchParams({ q: text, limit: 6, lang: 'en' })
+    if (text !== input) q.set('layer', 'street')
+    if (near) { let lat = +near.lat.toFixed(2), lon = +near.lon.toFixed(2); q.set('lat', lat); q.set('lon', lon); if (local) q.set('bbox', [lon - .5, lat - .4, lon + .5, lat + .4].map(n => n.toFixed(2)).join(',')) }
+    let r = await fetch('https://photon.komoot.io/api/?' + q); if (!r.ok) throw Error('Photon ' + r.status)
+    return (await r.json()).features || []
+  }
+  // A house number can throw the search off: drop matches that share only the number, and look for the street on its own.
+  let number = (input.match(/^\d+[a-z]?(?=\s+\S)/i) || [''])[0], rest = input.slice(number.length).trim(), typed = rest.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []
+  let fits = f => { let p = f.properties || {}, own = [p.name, p.street].join(' ').toLowerCase().split(/[^\p{L}\p{N}]+/u); return !number || !typed.length || typed.some(w => own.some(o => o.startsWith(w))) }
+  let found = near ? (await ask(true)).filter(fits) : []
+  if (near && number && rest.length > 2 && !found.length) found = (await ask(true, rest)).filter(fits)
+  if (found.length < (number ? 1 : 3)) found = [...found, ...(await ask(false)).filter(fits)]
+  let seen = new Set(), rows = []
+  for (let f of found) {
+    let p = f.properties || {}, [lon, lat] = f.geometry?.coordinates || [], street = p.type === 'street' ? p.name : p.street, town = p.type === 'city' ? '' : p.city || p.locality || p.district || p.county
+    let line = [number || !p.name ? p.housenumber : '', street].filter(Boolean).join(' '), guess = number && p.type === 'street' && street
+    if (guess) line = number + ' ' + street // the street is mapped but not this number: keep the number, without a pin
+    let named = p.type === 'street' ? '' : p.name, main = named || line; if (!main) continue
+    let name = [...new Set([main, line, town || p.state].filter(Boolean))].join(', '); if (seen.has(name)) continue; seen.add(name)
+    rows.push({ main, sub: [...new Set([named && line, town, p.state, p.countrycode !== 'US' && p.country].filter(Boolean))].join(', '), name, map: '', geo: guess || !Number.isFinite(lat) ? null : { lat: +lat.toFixed(6), lon: +lon.toFixed(6) } })
+  }
+  return rows.slice(0, 5)
+}
+
 // The position saved inside a JPEG photo, if the phone kept it: { lat, lon } or null.
 async function photoGeo(f) {
   if (!/jpe?g/i.test(f.type)) return null
@@ -266,7 +294,7 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
 <textarea id=raw aria-label="Observation" placeholder="What caught your eye? Use keyboard dictation for text.">${esc(r.raw)}</textarea>
 <small>Kept on this device as you go, even if the app closes. Recordings are saved as audio only.</small>
 <div class=editmedia id=media></div>
-<label for=place>Place</label><div class=row><input id=place value="${esc(place(r))}" placeholder="${mapsKey() ? 'Start typing a place' : 'Street, neighbourhood, city'}" autocomplete=off><button id=locate>◎ Locate</button></div><small id=placeinfo></small>
+<label for=place>Place</label><div class=row><input id=place value="${esc(place(r))}" placeholder="Start typing a place or address" autocomplete=off><button id=locate>◎ Locate</button></div><small id=placeinfo></small>
 <div id=places></div>
 <label for=title>Title · optional</label><input id=title value="${esc(r.title)}">
 <label for=tags>Tags · comma separated</label><input id=tags value="${esc(r.tags)}" placeholder="lettering, façades"><div id=suggestions class="row left"></div>
@@ -334,17 +362,20 @@ function edit(r = { id: crypto.randomUUID(), state: 'Inbox', created: Date.now()
   }
   // Suggestions while typing, a moment after the last letter. A failed search leaves the typed name as it is.
   const suggest = v => {
-    clearTimeout(typing); if (!mapsKey() || v.length < 2 || !navigator.onLine) return showPlaces([])
-    let mine = turn
+    clearTimeout(typing); let key = mapsKey(), mine = turn, live = () => here() && mine === turn
+    if (v.length < (key ? 2 : 3) || !navigator.onLine || !key && FD.placeLookup === 'off') return showPlaces([])
     typing = setTimeout(async () => {
-      session ||= crypto.randomUUID()
-      try { let rows = await googleSuggest(v, near, session); if (here() && mine === turn) { showPlaces(rows, 'GOOGLE MAPS') } }
-      catch (e) { if (here() && mine === turn) { showPlaces([]); info('Google Maps: ' + e.message) } }
-    }, 250)
+      if (key) {
+        session ||= crypto.randomUUID()
+        try { let rows = await googleSuggest(v, near, session); if (live()) showPlaces(rows, 'GOOGLE MAPS'); return }
+        catch (e) { if (live()) info('Google Maps: ' + e.message); if (FD.placeLookup === 'off') return live() && showPlaces([]) }
+      }
+      try { let rows = await freeSuggest(v, near); if (live()) showPlaces(rows, 'SUGGESTIONS · © OPENSTREETMAP') } catch { if (live()) showPlaces([]) }
+    }, key ? 250 : 400)
   }
   const choose = async x => {
     let mine = ++turn; clearTimeout(typing); showPlaces([]); from = 'maps'; unnamed = false; dirty = true
-    let set = p => { auto = p.name; geo = p.geo; map = p.map; $('#place').value = p.name; info('From Google Maps · edit as needed'); queueDraft() }
+    let key = x.id || x.map, set = p => { auto = p.name; geo = p.geo; map = p.map; $('#place').value = p.name; info((key ? 'From Google Maps · ' : '') + 'Edit as needed'); queueDraft() }
     if (!x.id) return set(x)
     let s = session; session = ''
     set({ name: [x.main, x.sub].filter(Boolean).join(', '), geo: null, map: '' })
@@ -512,7 +543,7 @@ $('#tools').onclick = () => {
   page('<article><button id=back>Field notes</button><h1>Archive & setup</h1><h2>Google Drive</h2><div id=drive>' + driveDetail() + '</div><h2>' + all.length + ' notes on this device</h2><p>' + (driveOn() && linked() ? 'Synced notes are also in your Drive folder. Notes waiting to sync exist only here.' : 'This browser holds your only copy until you export or connect Drive. Clearing site data or removing the app can erase notes.') + ' Back up now and then. ZIP files include original metadata, raw notes and recordings. Keep them private.</p><button class=dark id=backup>Download all (.zip)</button><label class=btn>Restore a Field Desk ZIP<input hidden id=import type=file accept=".zip"></label><small>Existing note IDs are skipped. Import only your own backups.</small><button id=source>Download app source</button>'
     + '<h2>Google Maps places</h2><div id=gmaps></div><h2>Install on iPhone</h2><p>Open this address in Safari. Tap Share, then Add to Home Screen. Choose Open as Web App if offered. Launch from the new icon while online and wait for “Offline ready” before taking notes.</p><p>On desktop use your browser’s install option if available. Each installation keeps its own notes; connect Drive and sync to bring them across.</p>'
     + '<h2>Capture & review</h2><p>Use keyboard dictation in the observation box for text, or record audio while the app stays open. Your keyboard may use its own speech service. A capture is kept on this device as you go: if the app closes, it waits on the home screen to resume.</p>'
-    + '<p>New notes ask for your location and fill in the place. Tap Locate to see what else is nearby, or start typing to search. With a Google Maps key the names come from Google Maps, which receives the position and what you type in the Place box; without one, the street and neighbourhood come from OpenStreetMap, which receives only the coordinates. A photo that carries its own location is used instead. Edit the place as you like, or clear it to keep no location. A place opens in Google Maps.</p>'
+    + '<p>New notes ask for your location and fill in the place. Tap Locate to see what else is nearby, or start typing to search. With a Google Maps key the names come from Google Maps, which receives the position and what you type in the Place box; without one, they come from OpenStreetMap: its lookup receives the coordinates, and Photon, a free search, receives what you type in the Place box and your position to about a kilometre. A photo that carries its own location is used instead. Edit the place as you like, or clear it to keep no location. A place opens in Google Maps.</p>'
     + '<p>Tidy from observation copies your observation into the draft with clean spacing and paragraphs. In the draft a blank line starts a paragraph, &gt; makes a pull quote, ## a subhead, *italic* and **bold**. Add as many sources as you need. Tap a tag to see every note with it, and tap a photo to see it full screen. Large photos are saved as 2400 px JPEGs.</p>'
     + '<p>Drive sync sends notes only to your own Drive folder. Apart from the place lookup, no outside service is connected.</p></article>')
   $('#back').onclick = home; drawMapsKey()
@@ -521,7 +552,7 @@ $('#tools').onclick = () => {
 }
 function drawMapsKey(note = '') {
   let k = mapsKey()
-  $('#gmaps').innerHTML = '<p>' + (k ? 'On. Key ending ' + esc(k.slice(-4)) + ' is saved on this device only.' : 'Paste a Google Maps key to have Locate and the Place box use Google’s places. It is saved on this device only.') + '</p>'
+  $('#gmaps').innerHTML = '<p>' + (k ? 'On. Key ending ' + esc(k.slice(-4)) + ' is saved on this device only.' : 'Optional. Paste a Google Maps key to have Locate and the Place box use Google’s places. It is saved on this device only.') + '</p>'
     + (k ? '<button id=dropkey>Remove key</button>' : '<div class=row><input id=mapskey aria-label="Google Maps key" placeholder="Google Maps key" autocomplete=off autocapitalize=off spellcheck=false><button class=dark id=savekey>Save key</button></div>') + '<p id=keynote><small>' + esc(note) + '</small></p>'
   if (k) return $('#dropkey').onclick = () => { delete localStorage.fdMapsKey; drawMapsKey('Key removed from this device.') }
   $('#savekey').onclick = async () => {
